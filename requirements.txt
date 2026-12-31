@@ -1,7 +1,4 @@
 PySide6
-keyboard
-pyqt_loading_button
+pynput
 winaccent
-numpy
-requests
 pyinstaller

@@ -1,6 +1,37 @@
 import json
-from typing import Dict , Optional
+from typing import Dict , List , Optional
 import os
+import re
+
+MODIFIER_LABELS = {
+    "ctrl": "Ctrl", "ctrl_l": "Ctrl", "ctrl_r": "Right Ctrl",
+    "alt": "Alt", "alt_l": "Alt", "alt_r": "Right Alt", "alt_gr": "Alt Gr",
+    "shift": "Shift", "shift_l": "Shift", "shift_r": "Right Shift",
+    "cmd": "Win", "cmd_l": "Win", "cmd_r": "Right Win",
+}
+
+
+def key_labels(combo: str) -> List[str]:
+    """Return readable names for a saved combo, modifiers first: "c+ctrl_l" -> Ctrl, C."""
+    # "+" separates the keys but can also be one of them, as in "*++".
+    names = re.findall(r"(?:^|\+)(\+|[^+]+)", combo)
+    names.sort(key=lambda name: name not in MODIFIER_LABELS)
+    return [_key_label(name) for name in names]
+
+
+def _key_label(name: str) -> str:
+    if name in MODIFIER_LABELS:
+        return MODIFIER_LABELS[name]
+    if len(name) == 1:
+        # Older versions saved Ctrl+C as the control character "\x03".
+        return chr(ord(name) + 64) if ord(name) < 27 else name.upper()
+    return name.replace("_", " ").title()
+
+
+def format_combo(combo: str) -> str:
+    return " + ".join(key_labels(combo)) if combo else ""
+
+
 class HotkeyConfig:
     
     def __init__(self, config_file: str):

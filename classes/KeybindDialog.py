@@ -1,134 +1,106 @@
-from PySide6.QtWidgets import ( QVBoxLayout, QHBoxLayout , QPushButton, QLabel, QTextEdit , QDialog)
-from PySide6.QtGui import (QFont)
-from typing import Optional
-import winaccent
+from typing import Callable, Optional
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+
+from classes.HotkeyConfig import format_combo
+from classes.Widgets import ElidedLabel
+
+
+class KeyField(QLabel):
+    """Shows the pressed keys. While it has the focus, keys don't do anything else."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("keyField")
+        self.setAlignment(Qt.AlignCenter)
+        self.setFixedHeight(64)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def show_combo(self, combo: str) -> None:
+        self.setText(format_combo(combo) or "Press a key")
+        self.setAccessibleName(f"Key: {format_combo(combo) or 'none'}")
+        self.setProperty("empty", not combo)
+        self.style().polish(self)
+
+    def keyPressEvent(self, event) -> None:
+        # Otherwise Enter would also press the Save button. Esc still closes the dialog.
+        if event.key() == Qt.Key_Escape:
+            super().keyPressEvent(event)
+
+
 class KeybindDialog(QDialog):
-    
-    def __init__(self, action_name: str, existing_key: str = "", parent=None):
+    """Asks for a key. After it is accepted, combo is the new key, or "" to remove it."""
+
+    WIDTH = 400
+
+    def __init__(self, title: str, existing_combo: str,
+                 get_other_user: Callable[[str], Optional[str]], parent=None):
         super().__init__(parent)
-        self.action_name = action_name
-        self.captured_key = existing_key
-        self.accepted_key = None
-        self.setWindowTitle("Set Keybind")
-        self.setFixedSize(350, 150)
+        self.combo = existing_combo
+        self.get_other_user = get_other_user
+        self.setWindowTitle("Set key")
         self.setModal(True)
 
+        title_label = ElidedLabel(title)
+        title_label.setProperty("heading", True)
+        instruction = QLabel("Press one key, or two keys together. "
+                             "It works in other apps and games too.")
+        instruction.setProperty("muted", True)
+        instruction.setWordWrap(True)
+        self.key_field = KeyField()
+        self.conflict_label = QLabel()
+        self.conflict_label.setTextFormat(Qt.PlainText)
+        self.conflict_label.setWordWrap(True)
+        self.conflict_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        # Two lines are always reserved, so the buttons don't move when it fills in.
+        self.conflict_label.setFixedHeight(2 * self.conflict_label.fontMetrics().lineSpacing())
+
+        self.remove_button = QPushButton("Remove key")
+        self.remove_button.setVisible(bool(existing_combo))
+        self.remove_button.clicked.connect(self._remove)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        self.save_button = QPushButton("Save")
+        self.save_button.setProperty("primary", True)
+        self.save_button.setDefault(True)
+        self.save_button.clicked.connect(self.accept)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addWidget(self.remove_button)
+        buttons.addStretch()
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.save_button)
+        for button in (self.remove_button, self.cancel_button, self.save_button):
+            button.setCursor(Qt.PointingHandCursor)
+
         layout = QVBoxLayout(self)
-
-        info_label = QLabel(f"Set keybind for: {action_name}")
-        info_label.setFont(QFont("Arial", 11, QFont.Bold))
-        info_label.setStyleSheet("color: white; background: transparent;")
-        layout.addWidget(info_label)
-
-        instruction = QLabel("Press your key combination (max 2 keys)")
-        instruction.setStyleSheet("color: #aaaaaa; background: transparent;")
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+        layout.addWidget(title_label)
         layout.addWidget(instruction)
+        layout.addWidget(self.key_field)
+        layout.addWidget(self.conflict_label)
+        layout.addLayout(buttons)
 
-        self.key_display = QTextEdit()
-        self.key_display.setReadOnly(True)
-        self.key_display.setFixedHeight(40)
-        self.key_display.setPlaceholderText("Press keys...")
-        self.key_display.setText(existing_key)
-        self.key_display.setStyleSheet("""
-            QTextEdit {
-                background: #2a2a2a;
-                color: white;
-                border: 2px solid #444;
-                border-radius: 0px;
-                padding: 5px;
-                font-size: 14px;
-                font-weight: bold;
-            }
-        """)
-        layout.addWidget(self.key_display)
-        
-        button_layout = QHBoxLayout()
-        
-        self.accept_btn = QPushButton("Accept")
-        self.accept_btn.setStyleSheet("""
-            QPushButton {
-                background: #28a745;
-                color: white;
-                border: none;
-                padding: 8px 20px;
-                border-radius: 5px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background: #218838;
-            }
-            QPushButton:pressed {
-                background: #1e7e34;
-            }
-        """)
-        self.accept_btn.clicked.connect(self._accept_keybind)
-        
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setStyleSheet("""
-            QPushButton {
-                background: #dc3545;
-                color: white;
-                border: none;
-                padding: 8px 20px;
-                border-radius: 5px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background: #c82333;
-            }
-            QPushButton:pressed {
-                background: #bd2130;
-            }
-        """)
-        self.cancel_btn.clicked.connect(self.reject)
+        self._show_combo()
+        self.setFixedSize(self.WIDTH, layout.totalHeightForWidth(self.WIDTH))
+        self.key_field.setFocus()
 
-        self.clear_btn = QPushButton("Clear")
-        self.clear_btn.setStyleSheet("""
-            QPushButton {
-                background: grey;
-                color: white;
-                border: none;
-                padding: 8px 20px;
-                border-radius: 5px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background: #c82333;
-            }
-            QPushButton:pressed {
-                background: #bd2130;
-            }
-        """)
-        self.clear_btn.clicked.connect(self.clear_keybind)
+    def set_pressed_keys(self, combo: str) -> None:
+        # With the focus on a button, keys such as Enter and Tab are for the dialog.
+        if self.key_field.hasFocus():
+            self.combo = combo
+            self._show_combo()
 
-        button_layout.addWidget(self.accept_btn)
-        button_layout.addWidget(self.cancel_btn)
-        button_layout.addWidget(self.clear_btn)
+    def _show_combo(self) -> None:
+        self.key_field.show_combo(self.combo)
+        self.save_button.setEnabled(bool(self.combo))
+        other_user = self.get_other_user(self.combo) if self.combo else None
+        self.conflict_label.setText(
+            f"Already used for {other_user}. Saving will move the key here." if other_user else "")
 
-        layout.addLayout(button_layout)
-        
-        self.setStyleSheet("""
-            QDialog {
-                background: qlineargradient(x1:0 y1:0, x2:1 y2:1, 
-                    stop:0 #051c2a stop:1 #44315f);
-                border: 2px solid """ + winaccent.accent_dark_1 + """;
-                border-radius: 0px;
-            }
-            QLabel {
-                background: transparent;
-            }
-        """)
-    def clear_keybind(self):
-        self.accepted_key = None
+    def _remove(self) -> None:
+        self.combo = ""
         self.accept()
-
-    def update_key_display(self, key_combo: str):
-        self.captured_key = key_combo
-        self.key_display.setText(key_combo)
-    
-    def _accept_keybind(self):
-        self.accepted_key = self.captured_key
-        self.accept()
-    
-    def get_keybind(self) -> Optional[str]:
-        return self.accepted_key

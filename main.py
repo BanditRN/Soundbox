@@ -1,601 +1,498 @@
-import sys
 import os
-import json
-import re
-from PySide6 import QtCore, QtWidgets, QtGui
-from PySide6.QtCore import Qt, QSize, Slot, QModelIndex, QMetaObject, QStringListModel
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-                               QListView, QPushButton, QSlider, QLabel, QComboBox,
-                               QMessageBox, QFileDialog, QAbstractItemView, QTextEdit)
-from PySide6.QtGui import QIcon, QFont
-from PySide6.QtMultimedia import QMediaPlayer
-from pyqt_loading_button import LoadingButton, AnimationType
-import winaccent
-import requests
+import subprocess
+import sys
+from typing import List, Optional
 
-from classes.Config import Config
-from classes.Stylesheets import Stylesheets
-from classes.SettingsManager import SettingsManager
+from PySide6.QtCore import QByteArray, QDir, QLockFile, QPoint, QSize, Qt, QTimer, QUrl, Slot
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QMainWindow, QMenu,
+                               QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
+
 from classes.AudioManager import AudioManager
-from classes.HotkeyConfig import HotkeyConfig
-from classes.HoverDelegate import HoverDelegate
+from classes.Config import Config
+from classes.EmptyState import EmptyState
+from classes.HeaderBar import HeaderBar
+from classes.HotkeyConfig import HotkeyConfig, format_combo
 from classes.HotkeyListenerThread import HotkeyListenerThread
 from classes.KeybindDialog import KeybindDialog
+from classes.MessageBar import MessageBar
+from classes.PlayerBar import PlayerBar
+from classes.SettingsManager import SettingsManager
+from classes.SoundGridView import SoundGridView
+from classes.SoundListModel import SoundListModel
+from classes.Stylesheets import Stylesheets
+from classes.Theme import Icon, Theme
+from classes.UpdateChecker import UpdateChecker
 
 os.environ["QT_LOGGING_RULES"] = "*.ffmpeg.*=false"
+
+STOP_ACTION = "stop sound"
+RELEASES_PAGE = "https://github.com/BanditRN/Soundbox/releases"
+VIRTUAL_CABLE_PAGE = "https://vb-audio.com/Cable/"
+PlaybackState = QMediaPlayer.PlaybackState
+
+
+def quoted(name: str) -> str:
+    """Quote a name for use in a sentence, keeping the word order right for Arabic names."""
+    # The invisible isolate characters stop the name from turning the sentence around.
+    return f"“\u2068{name}\u2069”"
+
+
 class ResourceManager:
-    
-    @staticmethod
-    def get_resource_path(relative_path: str) -> str:
-        try:
-            base_path = sys._MEIPASS
-        except Exception:
-            base_path = os.path.abspath("./resources")
-        return os.path.join(base_path, relative_path)
+    # PyInstaller unpacks the images next to the code, into sys._MEIPASS.
+    BASE_PATH = getattr(sys, "_MEIPASS", None) or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "resources")
+
+    @classmethod
+    def get_resource_path(cls, relative_path: str) -> str:
+        return os.path.join(cls.BASE_PATH, relative_path)
+
+    @classmethod
+    def get_icon(cls, icon_file: str) -> QIcon:
+        return QIcon(cls.get_resource_path(icon_file))
 
 
 class SoundboardWindow(QMainWindow):
-    
+
+    MINIMUM_SIZE = QSize(520, 460)
+
     def __init__(self):
         super().__init__()
-        self.old_pos = None
-        self.resizing = False
-        self.resize_handle = None
-        self.minimum_size = QSize(800, 600)
-        self.maximum_size = QSize(1200, 800)
         self.settings_manager = SettingsManager()
         self.audio_manager = AudioManager(self.settings_manager)
         self.hotkey_config = HotkeyConfig(Config.KEYBINDS_FILE)
-        self.hotkey_listener = None
-        self.current_capture_action = None
+        self.hotkey_listener: Optional[HotkeyListenerThread] = None
+        self.keybind_dialog: Optional[KeybindDialog] = None
+        self.current_sound: Optional[str] = None
+        self.requested_sound: Optional[str] = None
 
         self._setup_window()
         self._create_widgets()
-        self._setup_layouts()
+        self._setup_layout()
         self._connect_signals()
+        self._create_shortcuts()
         self._initialize_audio()
-        self._load_sounds()
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setWindowModality(QtCore.Qt.ApplicationModal)
-        self.setMouseTracking(True)
-        self.setStyleSheet("""
-                           QWidget{
-                           background: qlineargradient(x1:0 y1:0, x2:1 y2:1, stop:0 #051c2a stop:1 #44315f);
-                           color: transparent;
-                           border-radius: 5px;
-                           }
-                           QWidget#centralwidget{
-                           border-top-left-radius: 0px;
-                           border-top-right-radius: 0px;
-                           }
-                           QPushButton{
-                           background: transparent;
-                           }
-                           QPushButton#reloadBtn:hover:!pressed , QPushButton#stopkeybind_btn:hover:!pressed{
-                           background-color: #363637;
-                           }
-                           QPushButton:hover:pressed{
-                           background-color: #141417
-                           }
-                           QComboBox#audio_input_devices{
-                           color: white;
-                           background: radial-gradient(circle,rgba(5, 4, 4, 1) 59%, rgba(89, 89, 89, 0.66) 83%);
-                           border: 1px solid """+ winaccent.accent_dark_1 +""";
-                           height: 20px;
-                           }
-                           QComboBox#audio_input_devices QListView
-                           {
-                           border: 0px;
-                           background: radial-gradient(circle,rgba(5, 4, 4, 1) 59%, rgba(89, 89, 89, 0.66) 83%);
-                           color: white;
-                           }
-                           QComboBox#audio_input_devices::drop-down:button{
-                           background: transparent;
-                            border: 0px;
-                           }
-                           QComboBox#audio_input_devices::down-arrow{
-                           image: url("""+ ResourceManager.get_resource_path("down.png").replace("\\","/") +""");
-                           width: 12px;
-                           height: 12px;
-                           margin-right: 15px;
-                           }
-                           QLabel
-                           {
-                            background: transparent;
-                            color: white;
-                           }
-                           QListView{
-                            background: transparent;
-                            padding-right: 2px;
-                            padding-top: 2px;
-                            padding-bottom: 2px;
-                            color: white;
-                            border: 2px solid """ + winaccent.accent_dark_1 + """
-                            }
-                            QListView::item:hover{
-                            background: rgba(255, 255, 255, 0.1);
-                            border-radius: 5px;
-                            border: None;
-                            height: 40px;
-                            }
-                            QListView::item:selected{
-                            background: rgba(255, 255, 255, 0.2);
-                            border-radius: 5px;
-                            }
-                            QListView:focus{
-                            outline: None;
-                            }
-                            QTextEdit{
-                            color: white;
-                            background: grey;
-                            border-radius: 5px;
-                            background: """ + winaccent.accent_dark_1 + """;
-                            }
-                           """)
+        self._show_stop_key()
+        self._show_sounds()
+        self.sound_grid.setFocus()
 
-        QMetaObject.invokeMethod(
-            self, "_start_hotkey_listener", Qt.QueuedConnection)
-        
+        QTimer.singleShot(0, self._start_hotkey_listener)
+
+    # Window construction
+
+    def _setup_window(self) -> None:
+        self.setWindowTitle(f"SoundBox {QApplication.applicationVersion()}")
+        self.setWindowIcon(ResourceManager.get_icon("window_icon.png"))
+        self.setMinimumSize(self.MINIMUM_SIZE)
+        self.setStyleSheet(Stylesheets.get_main_style())
+
+        geometry = self.settings_manager.get("WindowGeometry", "")
+        if not self.restoreGeometry(QByteArray.fromBase64(str(geometry).encode())):
+            self.resize(*Config.WINDOW_SIZE)
+            frame = self.frameGeometry()
+            frame.moveCenter(QApplication.primaryScreen().availableGeometry().center())
+            self.move(frame.topLeft())
+
+    def _create_widgets(self) -> None:
+        devices = [dev.description() for dev in self.audio_manager.get_audio_input_devices()]
+
+        self.header = HeaderBar(self.settings_manager.get("Sort", HeaderBar.NEWEST))
+        self.sound_model = SoundListModel(self.hotkey_config, self)
+        self.sound_grid = SoundGridView(self.sound_model)
+        self.empty_state = EmptyState()
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.sound_grid)
+        self.pages.addWidget(self.empty_state)
+        self.message_bar = MessageBar()
+
+        self.player_bar = PlayerBar(devices, self.audio_manager.get_speakers_name())
+        self.player_bar.device_box.setCurrentText(self.settings_manager.get("DefaultInput", ""))
+        self.volume_controls = {
+            AudioManager.SPEAKERS: self.player_bar.speakers,
+            AudioManager.VIRTUAL_MIC: self.player_bar.virtual_mic,
+        }
+        for output, control in self.volume_controls.items():
+            control.set_state(self.audio_manager.get_volume(output),
+                              self.audio_manager.is_muted(output))
+
+        if not devices:
+            self.message_bar.show_action(
+                "No virtual cable was found, so only you will hear the sounds. "
+                "Install one, then restart SoundBox.",
+                "Get VB-Cable", lambda: self._open_page(VIRTUAL_CABLE_PAGE))
+
+    def _setup_layout(self) -> None:
+        header_row = QVBoxLayout()
+        header_row.setContentsMargins(16, 14, 16, 12)
+        header_row.addWidget(self.header)
+        # No margin on the right: the tiles' gap and the scroll bar fill it.
+        grid_row = QVBoxLayout()
+        grid_row.setContentsMargins(16, 0, 0, 4)
+        grid_row.addWidget(self.pages)
+        message_row = QVBoxLayout()
+        message_row.setContentsMargins(16, 0, 16, 0)
+        message_row.addWidget(self.message_bar)
+
+        central_widget = QWidget()
+        layout = QVBoxLayout(central_widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addLayout(header_row)
+        layout.addLayout(grid_row, 1)
+        layout.addLayout(message_row)
+        layout.addSpacing(8)
+        layout.addWidget(self.player_bar)
+        self.setCentralWidget(central_widget)
+
+    def _connect_signals(self) -> None:
+        self.header.viewChanged.connect(self._on_view_changed)
+        self.header.search_box.resultsRequested.connect(self.sound_grid.focus_first_sound)
+        self.header.reload_button.clicked.connect(self.reload_list)
+        self.header.folder_button.clicked.connect(self._select_folder)
+
+        self.sound_grid.soundActivated.connect(self._restart_sound)
+        self.sound_grid.playButtonClicked.connect(self._toggle_sound)
+        self.sound_grid.playPausePressed.connect(self.play_sound)
+        self.sound_grid.favoriteClicked.connect(self._toggle_favorite)
+        self.sound_grid.keyClicked.connect(self._edit_keybind)
+        self.sound_grid.menuRequested.connect(self._show_sound_menu)
+
+        self.player_bar.play_button.clicked.connect(self.play_sound)
+        self.player_bar.stop_button.clicked.connect(self.stop_sound)
+        self.player_bar.stop_key_button.clicked.connect(lambda: self._edit_keybind(STOP_ACTION))
+        self.player_bar.seekRequested.connect(self.audio_manager.seek)
+        self.player_bar.device_box.currentTextChanged.connect(self._change_input_device)
+        for output, control in self.volume_controls.items():
+            control.volumeChanged.connect(
+                lambda volume, output=output: self.audio_manager.set_volume(output, volume))
+            control.mutedChanged.connect(
+                lambda muted, output=output: self.audio_manager.set_muted(output, muted))
+
+        player = self.audio_manager.player
+        player.tracksChanged.connect(self._show_duration)
+        player.positionChanged.connect(self._show_position)
+        player.playbackStateChanged.connect(self._on_playback_state_changed)
+        player.errorOccurred.connect(self._on_player_error)
+
+    def _create_shortcuts(self) -> None:
+        QShortcut(QKeySequence.Find, self, self._focus_search)
+        QShortcut(QKeySequence.Refresh, self, self.reload_list)
+
+    def _initialize_audio(self) -> None:
+        self.audio_manager.setup_default_audio_output()
+        # Not saved here: if the saved device is unplugged, the first one in the
+        # list is only a stand-in until it comes back.
+        self.audio_manager.setup_audio_input(self.player_bar.device_box.currentText())
+
+    # Sounds on screen
+
+    def _favorites(self) -> List[str]:
+        return self.settings_manager.get("Favorites", [])
+
     @Slot()
-    def _start_hotkey_listener(self):
+    def _on_view_changed(self) -> None:
+        self.settings_manager.set("Sort", self.header.sort_order())
+        self._show_sounds()
+
+    def _show_sounds(self) -> None:
+        sounds = self.audio_manager.get_sound_list()
+        favorites = set(self._favorites())
+        with_key = set(self.hotkey_config.hotkeys.values())
+        groups = {
+            HeaderBar.ALL: sounds,
+            HeaderBar.FAVORITES: [sound for sound in sounds if sound in favorites],
+            HeaderBar.WITH_KEY: [sound for sound in sounds if sound in with_key],
+        }
+        self.header.set_counts({key: len(group) for key, group in groups.items()})
+
+        shown = groups[self.header.current_filter()]
+        search_text = self.header.search_text().casefold()
+        if search_text:
+            shown = [sound for sound in shown if search_text in sound.casefold()]
+        if self.header.sort_order() == HeaderBar.NAME:
+            shown = sorted(shown, key=str.casefold)
+
+        self.sound_grid.set_sounds(shown, favorites)
+        if not shown:
+            self._explain_empty_grid(bool(sounds))
+        self.pages.setCurrentWidget(self.sound_grid if shown else self.empty_state)
+
+    def _explain_empty_grid(self, folder_has_sounds: bool) -> None:
+        show_message = self.empty_state.show_message
+        directory = self.settings_manager.get("Directory")
+        if not directory:
+            show_message("Choose your sounds folder",
+                         "SoundBox plays the MP3, WAV, OGG and FLAC files in it.",
+                         "Choose folder", self._select_folder, Icon.FOLDER)
+        elif self.audio_manager.folder_unreadable:
+            show_message("This folder can't be opened",
+                         f"{directory}\nIt may have been moved, renamed or disconnected.",
+                         "Choose another folder", self._select_folder, Icon.WARNING)
+        elif not folder_has_sounds:
+            show_message("No sounds in this folder",
+                         f"{directory}\nAdd MP3, WAV, OGG or FLAC files to it, then press F5.",
+                         "Choose another folder", self._select_folder, Icon.FOLDER)
+        elif self.header.search_text():
+            show_message(f"No sounds match {quoted(self.header.search_text())}",
+                         "Try another word, or go back to all sounds.",
+                         "Show all sounds", self.header.show_all, Icon.SEARCH)
+        elif self.header.current_filter() == HeaderBar.FAVORITES:
+            show_message("No favorites yet", "Click the star on a sound to keep it here.",
+                         "Show all sounds", self.header.show_all, Icon.STAR)
+        else:
+            show_message("No sounds have a key yet",
+                         "Click “Set key” on a sound to play it from any app or game.",
+                         "Show all sounds", self.header.show_all, Icon.KEYBOARD)
+
+    @Slot()
+    def _focus_search(self) -> None:
+        self.header.search_box.setFocus()
+        self.header.search_box.selectAll()
+
+    @Slot()
+    def reload_list(self) -> None:
+        self.audio_manager.refresh_sound_list_cache()
+        self._show_sounds()
+        count = len(self.audio_manager.get_sound_list())
+        if count:
+            self.message_bar.show_info(f"Reloaded. {count} sound{'s' if count != 1 else ''} found.")
+
+    @Slot()
+    def _select_folder(self) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self, "Choose sounds folder", self.settings_manager.get("Directory", ""))
+        if directory:
+            self.settings_manager.set("Directory", directory)
+            self._show_sounds()
+
+    @Slot(str)
+    def _toggle_favorite(self, sound_name: str) -> None:
+        favorites = self._favorites()
+        if sound_name in favorites:
+            favorites = [name for name in favorites if name != sound_name]
+        else:
+            favorites = [*favorites, sound_name]
+        self.settings_manager.set("Favorites", favorites)
+        self._show_sounds()
+
+    @Slot(str, QPoint)
+    def _show_sound_menu(self, sound_name: str, position: QPoint) -> None:
+        self._create_sound_menu(sound_name).popup(position)
+
+    def _create_sound_menu(self, sound_name: str) -> QMenu:
+        combo = self.hotkey_config.get_hotkey_for_action(sound_name)
+        favorite = sound_name in self._favorites()
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        menu.addAction("Stop" if sound_name == self.current_sound else "Play",
+                       lambda: self._toggle_sound(sound_name))
+        menu.addSeparator()
+        menu.addAction(f"Change key ({format_combo(combo)})…" if combo else "Set key…",
+                       lambda: self._edit_keybind(sound_name))
+        if combo:
+            menu.addAction("Remove key", lambda: self._set_keybind(sound_name, ""))
+        menu.addAction("Remove from favorites" if favorite else "Add to favorites",
+                       lambda: self._toggle_favorite(sound_name))
+        menu.addSeparator()
+        menu.addAction("Show in folder", lambda: self._show_in_folder(sound_name))
+        return menu
+
+    def _show_in_folder(self, sound_name: str) -> None:
+        path = self.audio_manager.find_sound(sound_name)
+        if path is None:
+            self._warn_sound_missing(sound_name)
+        else:
+            subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+
+    # Device
+
+    @Slot(str)
+    def _change_input_device(self, device_name: str) -> None:
+        self.audio_manager.setup_audio_input(device_name)
+        self.settings_manager.set("DefaultInput", device_name)
+
+    # Playback
+
+    @Slot()
+    def play_sound(self) -> None:
+        """Pause or resume the current sound, or play the selected one."""
+        state = self.audio_manager.player.playbackState()
+        if state == PlaybackState.PlayingState:
+            self.audio_manager.pause()
+        elif state == PlaybackState.PausedState:
+            self.audio_manager.resume()
+        elif self.sound_grid.selected_sound():
+            self._play_sound_by_name(self.sound_grid.selected_sound())
+        else:
+            self.message_bar.show_info("Select a sound first.")
+
+    @Slot(str)
+    def _toggle_sound(self, sound_name: str) -> None:
+        if sound_name == self.current_sound:
+            self.stop_sound()
+        else:
+            self._play_sound_by_name(sound_name)
+
+    @Slot(str)
+    def _restart_sound(self, sound_name: str) -> None:
+        self.stop_sound()
+        self._play_sound_by_name(sound_name)
+
+    def _play_sound_by_name(self, sound_name: str) -> bool:
+        self.requested_sound = sound_name
+        if not self.audio_manager.play_sound_file(sound_name):
+            self._warn_sound_missing(sound_name)
+            return False
+        return True
+
+    def _warn_sound_missing(self, sound_name: str) -> None:
+        self._show_sounds()
+        self.message_bar.show_warning(
+            f"{quoted(sound_name)} isn't in your sounds folder anymore. "
+            "It may have been moved or deleted.")
+
+    @Slot()
+    def stop_sound(self) -> None:
+        if self.audio_manager.player.playbackState() != PlaybackState.StoppedState:
+            self.audio_manager.stop()
+
+    @Slot(PlaybackState)
+    def _on_playback_state_changed(self, state: PlaybackState) -> None:
+        self.current_sound = None if state == PlaybackState.StoppedState else self.requested_sound
+        self.player_bar.show_playback(self.current_sound, state == PlaybackState.PlayingState)
+        self.sound_model.set_playing(self.current_sound)
+        if state == PlaybackState.PlayingState:
+            # Replaying the same sound doesn't emit tracksChanged.
+            self._show_duration()
+
+    @Slot()
+    def _show_duration(self) -> None:
+        self.player_bar.set_duration(self.audio_manager.player.duration())
+
+    @Slot("qlonglong")
+    def _show_position(self, position: int) -> None:
+        duration = self.audio_manager.player.duration()
+        self.player_bar.set_position(position)
+        if self.current_sound and duration > 0:
+            self.sound_model.set_playing(self.current_sound, min(1.0, position / duration))
+
+    @Slot()
+    def _on_player_error(self) -> None:
+        self.stop_sound()
+        self.message_bar.show_warning(
+            f"{quoted(self.requested_sound)} can't be played. The file may be damaged.")
+
+    # Hotkeys
+
+    @Slot()
+    def _start_hotkey_listener(self) -> None:
         self.hotkey_listener = HotkeyListenerThread(self.hotkey_config)
         self.hotkey_listener.action_triggered.connect(self._execute_hotkey_action)
         self.hotkey_listener.key_captured.connect(self._update_keybind_dialog)
         self.hotkey_listener.start()
-    
+
     @Slot(str)
-    def _execute_hotkey_action(self, action_name: str):
-        if action_name == "stop sound":
+    def _execute_hotkey_action(self, action_name: str) -> None:
+        if action_name == STOP_ACTION:
             self.stop_sound()
-            return
-        self._play_sound_by_name(action_name)
+        else:
+            self._play_sound_by_name(action_name)
 
     @Slot(str)
-    def _update_keybind_dialog(self, combo: str):
+    def _update_keybind_dialog(self, combo: str) -> None:
         if self.keybind_dialog and self.keybind_dialog.isVisible():
-            self.keybind_dialog.update_key_display(combo)
+            self.keybind_dialog.set_pressed_keys(combo)
 
-    def showNormal(self):
-        if hasattr(self, '_original_geometry'):
-            self.setGeometry(self._original_geometry)
-        super().showNormal()
+    @Slot(str)
+    def _edit_keybind(self, action_name: str) -> None:
+        def get_other_user(combo: str) -> Optional[str]:
+            user = self.hotkey_config.get_action(combo)
+            if user is None or user == action_name:
+                return None
+            return "stopping the sound" if user == STOP_ACTION else quoted(user)
 
-    def _setup_window(self) -> None:
-        self.setWindowTitle("SoundBox")
-        self.setWindowIcon(QIcon(ResourceManager.get_resource_path("window_icon.png")))
-        self.setMinimumSize(self.minimum_size)
-        self.setMaximumSize(self.maximum_size)
-
-        screen = QApplication.primaryScreen().availableGeometry()
-        width, height = Config.WINDOW_SIZE
-        x = (screen.width() - width) // 2
-        y = (screen.height() - height) // 2
-        self.setGeometry(x, y, width, height)
-
-    def _create_widgets(self) -> None:
-        self.central_widget = QWidget()
-        self.central_widget.setObjectName("centralwidget")
-        self._create_media_buttons()
-        self._create_volume_controls()
-        self._create_audio_device_widgets()
-        self._create_sound_list_widget()
-        self._create_other_widgets()
-        self._create_seek_slider()
-        self._create_start_end_labels()
-
-    def _create_seek_slider(self) -> None:
-        self.seek_slider = QSlider(Qt.Horizontal)
-        self.seek_slider.setValue(0)
-        self.seek_slider.setStyleSheet("border: 0px;background: transparent;")
-        self.seek_slider.setCursor(Qt.PointingHandCursor)
-        self.seek_slider.setFocusPolicy(Qt.NoFocus)
-        self.seek_slider.setDisabled(True)
-
-    def _create_start_end_labels(self) -> None:
-        self.start_label = QLabel("00:00")
-        self.start_label.setFont(QFont("Arial", 10))
-        self.start_label.setStyleSheet("border: none;background: transparent;")
-        
-        self.end_label = QLabel("00:00")
-        self.end_label.setFont(QFont("Arial", 10))
-        self.end_label.setStyleSheet("border: none;background: transparent;")
-
-    def _create_media_buttons(self) -> None:
-        self.play_button = self._create_icon_button("play.png", (70, 50), (50, 50))
-        self.reload_button = self._create_icon_button("reload.png", (30, 30), (20, 20))
-        self.reload_button.setObjectName("reloadBtn")
-        self.stop_button = self._create_icon_button("stop.webp", (70, 50), (50, 50))
-        self.stopkeybind_btn = self._create_icon_button("stop_keybind.png", (30, 30), (20, 20))
-        self.stopkeybind_btn.setObjectName("stopkeybind_btn")
-        self.stopkeybind_btn.setToolTip("Set keybind for Stop action")
-
-    def _create_volume_controls(self) -> None:
-        self.volume_input_slider_value = self._create_label(
-            str(self.settings_manager.get("VolumeInput", 50)), 12)
-        self.volume_slider_input = self._create_volume_slider("VolumeInput")
-        self.volume_slider_input.setFocusPolicy(Qt.NoFocus)
-
-    def _create_audio_device_widgets(self) -> None:
-        self.audio_input_devices = QComboBox()
-        self.audio_input_devices.setObjectName("audio_input_devices")
-        input_devices = [dev.description() for dev in self.audio_manager.get_audio_input_devices()]
-        self.audio_input_devices.addItems(input_devices)
-        self.audio_input_devices.setCurrentText(self.settings_manager.get("DefaultInput", ""))
-        self.input_device_label = self._create_label("Select Virtual Cable / Mic Output", 12)
-
-    def _create_sound_list_widget(self) -> None:
-        self.list_view = QListView()
-        self.model = QStringListModel()
-        self.list_view.setModel(self.model)
-        self.list_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.list_view.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.list_view.setMouseTracking(True)
-        self.list_view.setSpacing(2)
-        self.list_view.setUniformItemSizes(True)
-        self.list_view.setViewMode(QListView.ListMode)
-        self.list_view.setResizeMode(QListView.Adjust)
-        self.list_view.setWrapping(False)
-        self.list_view.setIconSize(QSize(100, 40))
-        self.list_view.setFont(QFont("Arial", 13))
-        self.list_view.setStyleSheet(Stylesheets.get_scrollbar_style())
-        self.list_view.setAutoFillBackground(True)
-        self.list_view.viewport().setAutoFillBackground(True)
-
-        self.hover_delegate = HoverDelegate(self)
-        self.list_view.setItemDelegate(self.hover_delegate)
-    
-    def _create_other_widgets(self) -> None:
-        self.now_playing = QLabel("Now Playing: None")
-        self.now_playing.setFont(QFont("Arial", 12))
-        self.now_playing.setStyleSheet("border: none;background: transparent;")
-
-        self.search_box = QTextEdit()
-        self.search_box.setPlaceholderText("Search...")
-        self.search_box.setFixedHeight(25)
-        self.search_box.setFixedWidth(150)
-
-        self.select_folder_btn = LoadingButton(self)
-        self.select_folder_btn.setText("Select Sound Folder")
-        self.select_folder_btn.setAnimationType(AnimationType.Circle)
-        self.select_folder_btn.setAnimationSpeed(2000)
-        self.select_folder_btn.setAnimationColor(QtGui.QColor(0, 0, 0))
-        self.select_folder_btn.setAnimationWidth(15)
-        self.select_folder_btn.setAnimationStrokeWidth(3)
-        self.select_folder_btn.setStyleSheet(Stylesheets.get_button_style())
-
-    def _create_icon_button(self, icon_file: str, size: tuple, icon_size: tuple = None) -> QPushButton:
-        button = QPushButton()
-        button.setIcon(QIcon(ResourceManager.get_resource_path(icon_file)))
-        if icon_size:
-            button.setIconSize(QSize(*icon_size))
-        button.setStyleSheet("QPushbutton{background-color: transparent;border: 0px;}")
-        button.setFlat(True)
-        button.setCursor(Qt.PointingHandCursor)
-        button.setFixedSize(*size)
-        button.setFocusPolicy(Qt.NoFocus)
-        return button
-
-    def _create_label(self, text: str, font_size: int) -> QLabel:
-        label = QLabel(text)
-        font = QFont()
-        font.setPointSize(font_size)
-        label.setFont(font)
-        label.setStyleSheet("padding-bottom: 5px; border: transparent; background: transparent; color: white;")
-        return label
-    
-    def _create_volume_slider(self, env_var: str) -> QSlider:
-        slider = QSlider(Qt.Horizontal)
-        slider.setCursor(Qt.PointingHandCursor)
-        slider.setMaximum(100)
-        slider.setMinimum(0)
-        slider.setValue(int(self.settings_manager.get(env_var)))
-        slider.setStyleSheet("border: 0px;background: transparent;")
-        return slider
-    
-    def _setup_layouts(self) -> None:
-        main_layout = QVBoxLayout(self.central_widget)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        for widget in self.central_widget.children():
-            if isinstance(widget, QLabel) or isinstance(widget, QPushButton):
-                widget.setStyleSheet("background: transparent;")
-
-        title_bar = QHBoxLayout()
-        title_bar.setSpacing(0)
-        title_text = QLabel("SoundBox", textFormat=Qt.PlainText)
-        title_text.setFont(QFont("Arial", 16, QFont.Bold))
-        title_text.setStyleSheet("color: white; border: None;background: transparent;padding-top: 5px;")
-        title_bar.addWidget(title_text, alignment=Qt.AlignLeft)
-        title_bar.addStretch()
-        title_bar.setContentsMargins(10, 0, 0, 10)
-
-        v_layout = QVBoxLayout()
-        v_layout.setContentsMargins(10, 10, 10, 10)
-        v_layout.setSpacing(10)
-        main_layout.addLayout(v_layout)
-
-        controls_layout = QHBoxLayout()
-        controls_layout.setAlignment(Qt.AlignCenter | Qt.AlignBottom)
-        controls_layout.addWidget(self.play_button)
-        controls_layout.addWidget(self.stop_button)
-
-        bottom_layout = QHBoxLayout()
-        bottom_layout.setAlignment(Qt.AlignCenter | Qt.AlignBottom)
-
-        input_layout = QVBoxLayout()
-        input_layout.setAlignment(Qt.AlignCenter)
-        input_layout.addWidget(self.input_device_label, alignment=Qt.AlignCenter)
-        input_layout.addWidget(self.audio_input_devices)
-        input_layout.addWidget(self.volume_input_slider_value, alignment=Qt.AlignCenter)
-        input_layout.addWidget(self.volume_slider_input)
-
-        bottom_layout.addLayout(input_layout)
-
-        hlayout = QHBoxLayout()
-        hlayout.addWidget(self.search_box, alignment=Qt.AlignLeft)
-        hlayout.addSpacing(170)
-        hlayout.addWidget(self.now_playing, alignment=Qt.AlignCenter)
-        hlayout.addSpacing(1000)
-        hlayout.addWidget(self.stopkeybind_btn, alignment=Qt.AlignRight)
-        hlayout.addWidget(self.reload_button, alignment=Qt.AlignRight)
-
-        v_layout.addLayout(hlayout)
-        v_layout.addWidget(self.list_view)
-        v_layout.addLayout(controls_layout)
-
-        seek_layout = QHBoxLayout()
-        seek_layout.addWidget(self.start_label, alignment=Qt.AlignLeft)
-        seek_layout.addSpacing(10)
-        seek_layout.addWidget(self.seek_slider)
-        seek_layout.addSpacing(10)
-        seek_layout.addWidget(self.end_label, alignment=Qt.AlignRight)
-        v_layout.addLayout(seek_layout)
-        v_layout.addLayout(bottom_layout)
-        v_layout.addWidget(self.select_folder_btn)
-
-        self.setCentralWidget(self.central_widget)
-    
-    def _connect_signals(self) -> None:
-        self.play_button.clicked.connect(self.play_sound)
-        self.stop_button.clicked.connect(self.stop_sound)
-        self.audio_input_devices.currentTextChanged.connect(self._change_input_device)
-        self.volume_slider_input.valueChanged.connect(self._update_volume)
-        self.list_view.doubleClicked.connect(self.stop_sound)
-        self.list_view.doubleClicked.connect(self.play_sound)
-        self.hover_delegate.buttonClicked.connect(self._on_keybind_button_clicked)
-        self.stopkeybind_btn.clicked.connect(self._on_keybind_button_clicked)
-
-        self.select_folder_btn.setAction(lambda: QMetaObject.invokeMethod(
-            self, "_select_folder", Qt.QueuedConnection))
-        self.search_box.textChanged.connect(self._filter_sound_list)
-        self.reload_button.clicked.connect(self.reload_list)
-        self.audio_manager.player.tracksChanged.connect(self._reset_slider)
-        self.audio_manager.player.positionChanged.connect(self._set_seek_slider_value)
-        self.audio_manager.player.playbackStateChanged.connect(self._on_playback_state_changed)
-        self.seek_slider.sliderPressed.connect(self._disconnect_slider)
-        self.seek_slider.sliderReleased.connect(self._set_players_index)
-
-    def _reset_slider(self) -> None:
-        self.seek_slider.setMaximum(self.audio_manager.player.duration())
-        self.end_label.setText(self.ms_to_hms(str(self.audio_manager.player.duration())))
-        self.seek_slider.setValue(0)
-
-    def _disconnect_slider(self) -> None:
-        self.audio_manager.player.positionChanged.disconnect(self._set_seek_slider_value)
-
-    def _set_seek_slider_value(self) -> None:
-        self.start_label.setText(self.ms_to_hms(str(self.audio_manager.player.position())))
-        self.seek_slider.setValue(self.audio_manager.player.position())
-
-    def _set_players_index(self) -> None:
-        pos = self.seek_slider.value()
-        self.audio_manager.player.setPosition(pos)
-        if self.audio_manager.virtual_cable_output is not None:
-            self.audio_manager.virtual_cable_player.setPosition(pos)
-        self.audio_manager.player.positionChanged.connect(self._set_seek_slider_value)
-
-    def ms_to_hms(self, ms_str):
-        ms = int(re.match(r'^(\d+)$', ms_str).group(1))
-        minutes = (ms // (1000 * 60)) % 60
-        seconds = (ms // 1000) % 60
-        return f"{minutes:02d}:{seconds:02d}"
-
-    def _initialize_audio(self) -> None:
-        self.settings_manager.update_environment_variables()
-        self.audio_manager.setup_default_audio_output()
-        self._change_input_device()
-        self.audio_manager.set_volume(int(self.settings_manager.get("VolumeInput", 50)))
-    
-    def _load_sounds(self) -> None:
-        sound_list = self.audio_manager.get_sound_list()
-        self.model.setStringList(sound_list)
-    
-    def _update_volume(self) -> None:
-        if self.sender() == self.volume_slider_input:
-            input_volume = self.volume_slider_input.value()
-            self.settings_manager.set("VolumeInput", input_volume)
-            os.environ["VolumeInput"] = str(input_volume)
-            self.volume_input_slider_value.setText(str(input_volume))
-            self.audio_manager.set_volume(input_volume)
-    
-    def _change_input_device(self) -> None:
-        device_name = self.audio_input_devices.currentText()
-        self.audio_manager.setup_audio_input(device_name)
-        self.settings_manager.set("DefaultInput", device_name)
-        self.audio_manager.set_volume(int(self.settings_manager.get("VolumeInput", 50)))
-
-    @Slot()
-    def _select_folder(self) -> None:
-        self.select_folder_btn.isRunning = True
-        self.select_folder_btn.update()
-        selected_directory = QFileDialog.getExistingDirectory(
-            self, "Select Audio Directory")
-        
-        if selected_directory:
-            os.environ["SOUNDBOARD_DIR"] = selected_directory
-            self.settings_manager.set("Directory", selected_directory)
-            self._load_sounds()
-        self.select_folder_btn.isRunning = False
-        self.select_folder_btn.update()
-
-    @Slot(QModelIndex)
-    def _on_keybind_button_clicked(self, index: QModelIndex) -> None:
-        sender = self.sender()
-        if sender == self.stopkeybind_btn:
-            action_name = "stop sound"
-        else:
-            if not index.isValid():
-                return
-            action_name = self.model.data(index, Qt.DisplayRole)
-
-        self.current_capture_action = action_name
-        existing_key = self.hotkey_config.get_hotkey_for_action(action_name)
-        self.keybind_dialog = KeybindDialog(action_name, existing_key or "", self)
+        title = ("Key to stop the sound" if action_name == STOP_ACTION
+                 else f"Key for {quoted(action_name)}")
+        existing_combo = self.hotkey_config.get_hotkey_for_action(action_name) or ""
+        self.keybind_dialog = KeybindDialog(title, existing_combo, get_other_user, self)
         self.hotkey_listener.start_capture_mode()
         result = self.keybind_dialog.exec()
         self.hotkey_listener.stop_capture_mode()
-        if result == QtWidgets.QDialog.Accepted:
-            new_combo = self.keybind_dialog.get_keybind()
-            if new_combo is None:
-                old_combo = self.hotkey_config.get_hotkey_for_action(action_name)
-                self.hotkey_config.remove_hotkey(old_combo)
-            if new_combo:
-                old_combo = self.hotkey_config.get_hotkey_for_action(action_name)
-                if old_combo:
-                    self.hotkey_config.remove_hotkey(old_combo)
-                self.hotkey_config.add_hotkey(action_name, new_combo)
-
+        new_combo = self.keybind_dialog.combo
         self.keybind_dialog = None
-        self.current_capture_action = None
+        if result == QDialog.Accepted:
+            self._set_keybind(action_name, new_combo)
 
-    def _filter_sound_list(self) -> None:
-        filter_text = self.search_box.toPlainText().lower()
-        all_sounds = self.audio_manager.get_sound_list()
-        
-        if filter_text:
-            filtered_sounds = [sound for sound in all_sounds if filter_text in sound.lower()]
-        else:
-            filtered_sounds = all_sounds
-        
-        self.model.setStringList(filtered_sounds)
+    def _set_keybind(self, action_name: str, combo: str) -> None:
+        """Give an action a key, taking it from any other action. "" removes its key."""
+        existing_combo = self.hotkey_config.get_hotkey_for_action(action_name)
+        if existing_combo:
+            self.hotkey_config.remove_hotkey(existing_combo)
+        if combo:
+            self.hotkey_config.add_hotkey(action_name, combo)
+        self._show_sounds()
+        self._show_stop_key()
 
-    def reload_list(self) -> None:
-        self.audio_manager.refresh_sound_list_cache()
-        self._load_sounds()
+    def _show_stop_key(self) -> None:
+        combo = self.hotkey_config.get_hotkey_for_action(STOP_ACTION)
+        self.player_bar.stop_key_button.setText(
+            f"Stop key: {format_combo(combo)}" if combo else "Set stop key")
 
-    def closeEvent(self, event):
+    # Window events
+
+    @staticmethod
+    def _open_page(address: str) -> None:
+        QDesktopServices.openUrl(QUrl(address))
+
+    @Slot(str)
+    def show_update_message(self, latest_version: str) -> None:
+        self.message_bar.show_action(
+            f"SoundBox {latest_version} is available. "
+            f"You have version {QApplication.applicationVersion()}.",
+            "Download", lambda: self._open_page(RELEASES_PAGE))
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            if self.focusWidget() is self.header.search_box:
+                self.header.search_box.clear()
+            else:
+                self.close()
+
+    def closeEvent(self, event) -> None:
+        self.settings_manager.set("WindowGeometry", self.saveGeometry().toBase64().data().decode())
+        self.settings_manager.flush()
         if self.hotkey_listener:
             self.hotkey_listener.stop()
             self.hotkey_listener.wait()
         event.accept()
 
-    def _on_playback_state_changed(self, state) -> None:
-        if state == QMediaPlayer.PlaybackState.StoppedState:
-            self.now_playing.setText("Now Playing: None")
-            self.now_playing.setStyleSheet("color: white; border: None;background: transparent;")
-            self.play_button.setIcon(QIcon(ResourceManager.get_resource_path("play.png")))
-            self.seek_slider.setDisabled(True)
-        elif state == QMediaPlayer.PlaybackState.PausedState:
-            self.play_button.setIcon(QIcon(ResourceManager.get_resource_path("play.png")))
-            self.seek_slider.setEnabled(True)
-        elif state == QMediaPlayer.PlaybackState.PlayingState:
-            self.play_button.setIcon(QIcon(ResourceManager.get_resource_path("pause.png")))
-            self.seek_slider.setEnabled(True)
-    
-    def _toggle_maximize(self) -> None:
-        current_state = self.windowState() 
-        if current_state & Qt.WindowMaximized:
-            self.showNormal()
-            self.overrideWindowState(Qt.WindowNoState)
-        else:
-            self.showMaximized()
-            self.overrideWindowState(Qt.WindowMaximized)
-            
-    def play_sound(self) -> None:
-        current_state = self.audio_manager.player.playbackState()
-        
-        if current_state == QMediaPlayer.PlaybackState.StoppedState:
-            selected_item = self.list_view.currentIndex()
-            if selected_item.isValid():
-                sound_name = self.model.data(selected_item, Qt.DisplayRole)
-                if self._play_sound_by_name(sound_name):
-                    self.now_playing.setText(f"Now Playing: {sound_name}")
-                    self.now_playing.setStyleSheet("color: green; border: None;background: transparent;")
-                else:
-                    QMessageBox.warning(self, "Error", "Sound file not found.")
-            else:
-                QMessageBox.warning(self, "Error", "No sound selected.")
-        elif current_state == QMediaPlayer.PlaybackState.PausedState:
-            self.audio_manager.player.play()
-            if self.audio_manager.virtual_cable_output is not None:
-                self.audio_manager.virtual_cable_player.play()
-        else:
-            self._pause_sound()
-    
-    @Slot(str)
-    def _play_sound_by_name(self, sound_name: str) -> bool:
-        try:
-            if self.audio_manager.play_sound_file(sound_name):
-                self.now_playing.setText(f"Now Playing: {sound_name}")
-                self.now_playing.setStyleSheet("color: green; border: None")
-                return True
-            else:
-                if sound_name:
-                    QMessageBox.warning(self, "Error", "Sound file not found.")
-                return False
-        except Exception:
-            return False
-    
-    def _pause_sound(self) -> None:
-        if self.audio_manager.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.audio_manager.player.pause()
-            if self.audio_manager.virtual_cable_output is not None:
-                self.audio_manager.virtual_cable_player.pause()
-    
-    def stop_sound(self) -> None:
-        current_state = self.audio_manager.player.playbackState()
-        if current_state in [QMediaPlayer.PlaybackState.PlayingState, 
-                           QMediaPlayer.PlaybackState.PausedState]:
-            self.audio_manager.player.stop()
-            if self.audio_manager.virtual_cable_output is not None:
-                self.audio_manager.virtual_cable_player.stop()
-            self.end_label.setText("00:00")
-    
-    def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key_Escape:
-            self.close()
 
-class SoundboardApplication:
-    
-    def __init__(self):
-        app.setApplicationName("SoundBox by BanditRN")
-        app.setApplicationVersion("0.7.0")
-        app.setWindowIcon(QIcon(ResourceManager.get_resource_path("window_icon.png")))
+def run(app: QApplication) -> int:
+    app.setApplicationName("SoundBox by BanditRN")
+    app.setApplicationVersion("2.0")
+    app.setWindowIcon(ResourceManager.get_icon("window_icon.png"))
+    Theme.apply(app)
 
-    def run(self) -> int:
-        self.window = SoundboardWindow()
-        self.window.show()
-        return app.exec()
-    
+    lockfile = QLockFile(QDir.tempPath() + '/Soundbox.lock')
+    if not lockfile.tryLock(100):
+        QMessageBox.warning(None, "Warning", "Another instance of SoundBox is already running.")
+        return 0
+
+    window = SoundboardWindow()
+    window.show()
+
+    update_checker = UpdateChecker()
+    update_checker.update_found.connect(window.show_update_message)
+    update_checker.start(app.applicationVersion())
+    return app.exec()
+
+
 if __name__ == "__main__":
     try:
-        lockfile = QtCore.QLockFile(QtCore.QDir.tempPath() + '/Soundbox.lock')
-        global app
+        # Kept outside run(), so the window is always destroyed before the application.
         app = QApplication(sys.argv)
-        if lockfile.tryLock(100):
-            MainApp = SoundboardApplication()
-            try:
-                response = requests.get("https://api.github.com/repos/BanditRN/Soundbox/releases", timeout=5)
-                latest_version = json.loads(response.text)[0]["tag_name"]
-                if latest_version > app.applicationVersion():
-                    QMessageBox.information(None, "Update Available", f"A new version of SoundBox is available: {latest_version}. You are using version {app.applicationVersion()}.<br>Please go to <a href = 'https://github.com/BanditRN/Soundbox/releases'>Github Releases</a>")
-            except requests.RequestException:
-                pass
-            app.processEvents()
-            sys.exit(MainApp.run())
-        else:
-            QMessageBox.warning(None, "Warning", "Another instance of SoundBox is already running.")
-            sys.exit(0)
+        sys.exit(run(app))
     except Exception as e:
         with open(Config.LOG_FILE, "w") as f:
             f.write(f"Application error: {str(e)}")
